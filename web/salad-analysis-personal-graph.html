@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>サラダ実験：究極統合解析システム（個人線グラフ対応）</title>
+    
+    <!-- 必要なライブラリの読み込み -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Recharts用 (バージョンを安定版に固定してエラーを解消) -->
+    <script src="https://unpkg.com/prop-types/prop-types.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/recharts/2.12.7/Recharts.js"></script>
+    
+    <!-- Excelパース用 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    
+    <!-- アイコン用 -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body { font-family: 'Helvetica Neue', Arial, 'Hiragino Kaku Gothic ProN', 'Hiragino Sans', Meiryo, sans-serif; }
+        .custom-scrollbar::-webkit-scrollbar { width: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+        @media print {
+            .print-hidden { display: none !important; }
+            body { background: white !important; }
+            .shadow-xl, .shadow-2xl { box-shadow: none !important; }
+            .rounded-3xl, .rounded-\[64px\] { border-radius: 0 !important; border: none !important; }
+        }
+    </style>
+</head>
+<body class="bg-slate-100 min-h-screen text-slate-800">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo } = React;
+        const { BarChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ErrorBar, ReferenceLine, Cell, LabelList, ComposedChart } = window.Recharts;
+
+        // アイコン表示用のコンポーネント（ReactのDOM管理との競合エラーを修正）
+        const Icon = ({ name, size = 16, className = "" }) => {
+            const ref = React.useRef(null);
+            useEffect(() => {
+                if (ref.current && window.lucide) {
+                    ref.current.innerHTML = `<i data-lucide="${name}" class="${className}"></i>`;
+                    window.lucide.createIcons({
+                        root: ref.current,
+                        attrs: { width: size, height: size }
+                    });
+                }
+            }, [name, size, className]);
+            return <span ref={ref} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}></span>;
+        };
+
+        const MODES = {
+            EXP1: {
+                id: 'EXP1',
+                title: '実験1（音圧操作 / 7条件）',
+                items: [
+                "リフレッシュ", "わくわく", "安心/リラックス", "満足", "また食べたい", 
+                "食べるのが楽しい", "おいしさ", "新鮮さ", "シャキシャキ感", 
+                "音の心地よさ", "頭がすっきりした", "咀嚼音を意識した", "音の自然さ"
+                ],
+                conditions: [
+                { id: 'A', label: '60dB' }, { id: 'B', label: '65dB' }, { id: 'C', label: '70dB' },
+                { id: 'D', label: '75dB' }, { id: 'E', label: '80dB' }, { id: 'F', label: '85dB' }, { id: 'G', label: '90dB' }
+                ],
+                cycle: 14,
+                fallbackStart: 12
+            },
+            EXP2: {
+                id: 'EXP2',
+                title: '実験2（周波数操作 / 6条件）',
+                items: [
+                "リフレッシュ", "わくわく", "安心/リラックス", "満足", "また食べたい", 
+                "食べるのが楽しい", "おいしさ", "新鮮さ", "シャキシャキ感", 
+                "音の心地よさ", "頭がすっきりした", "咀嚼音を意識した", "音の自然さ"
+                ],
+                conditions: [
+                { id: 'A', label: 'A' }, { id: 'B', label: 'B(0.5-2.0)' }, { id: 'C', label: 'C(2.0-3.5)' },
+                { id: 'D', label: 'D(3.5-5.0)' }, { id: 'E', label: 'E(0.5-3.5)' }, { id: 'F', label: 'F(0.5-5.0)' }
+                ],
+                cycle: 14, 
+                fallbackStart: 12 
+            }
+        };
+
+        const BAR_COLOR = '#2563eb'; 
+        const AXIS_COLOR = '#000000';
+
+        // ツールチップのカスタムコンポーネント（平均値だけをすっきり表示）
+        const CustomTooltip = ({ active, payload, label }) => {
+            if (active && payload && payload.length) {
+                const meanData = payload.find(p => p.dataKey === 'mean');
+                if (!meanData) return null;
+                return (
+                    <div className="bg-white p-3 shadow-xl rounded-xl border border-slate-200 font-bold">
+                        <p className="text-slate-800 mb-1 text-sm">{label}</p>
+                        <p className="text-blue-600 text-base">全体平均: {meanData.value}</p>
+                    </div>
+                );
+            }
+            return null;
+        };
+
+        const App = () => {
+            const [currentModeId, setCurrentModeId] = useState('EXP1');
+            const [activeTab, setActiveTab] = useState('likert'); 
+            const [selectedIdx, setSelectedIdx] = useState(0);
+            
+            // 個人プロット表示のトグル
+            const [showIndividualLines, setShowIndividualLines] = useState(false);
+            
+            const [rawMag1, setRawMag1] = useState(null);
+            const [rawRes1, setRawRes1] = useState(null);
+            const [rawMag2, setRawMag2] = useState(null);
+            const [rawRes2, setRawRes2] = useState(null);
+
+            const [bestCol1, setBestCol1] = useState(111);
+            const [bestCol2, setBestCol2] = useState(111);
+
+            const [processedData, setProcessedData] = useState(null); 
+            const [bestConditionData, setBestConditionData] = useState({ counts: {}, details: [] }); 
+            const [debugLogs, setDebugLogs] = useState([]);
+
+            const currentMode = MODES[currentModeId];
+
+            const addLog = (msg, type = "info") => {
+                setDebugLogs(prev => [{ msg, type, time: new Date().toLocaleTimeString() }, ...prev].slice(0, 20));
+            };
+
+            const normalizeId = (val) => {
+                if (val === undefined || val === null) return "";
+                let s = String(val).trim();
+                s = s.replace(/[０-９]/g, m => String.fromCharCode(m.charCodeAt(0) - 0xFEE0));
+                return s.split('.')[0];
+            };
+
+            const switchMode = (modeId) => {
+                setCurrentModeId(modeId);
+                setRawMag1(null); setRawRes1(null);
+                setRawMag2(null); setRawRes2(null);
+                setProcessedData(null);
+                setBestConditionData({ counts: {}, details: [] });
+                setSelectedIdx(0);
+                if(modeId === 'EXP2') {
+                    setBestCol1(96); setBestCol2(96);
+                } else {
+                    setBestCol1(111); setBestCol2(111);
+                }
+                addLog(`${MODES[modeId].title} に切り替えました。`, "info");
+                document.querySelectorAll('input[type="file"]').forEach(el => el.value = "");
+            };
+
+            const handleFileUpload = (group, type, e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    try {
+                        const workbook = XLSX.read(event.target.result, { type: 'array' });
+                        const data = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1 });
+                        
+                        if (type === 'res') {
+                            const headers = data[0] || [];
+                            const bestIdx = headers.findIndex(h => h && (String(h).includes("全体を通して最も") || String(h).includes("一番") || String(h).includes("最も")));
+                            
+                            if (group === 1) {
+                                setRawRes1(data);
+                                if (bestIdx !== -1) setBestCol1(bestIdx + 1);
+                            } else {
+                                setRawRes2(data);
+                                if (bestIdx !== -1) setBestCol2(bestIdx + 1);
+                            }
+                            addLog(`G${group}-回答読込 (${bestIdx !== -1 ? `最良列:${bestIdx + 1} を自動検知` : '最良列検知できず'})`, "success");
+                        } else {
+                            if (group === 1) setRawMag1(data);
+                            else setRawMag2(data);
+                            addLog(`G${group}-管理表読込完了`, "success");
+                        }
+                    } catch (err) {
+                        addLog(`ファイル読込エラー`, "error");
+                    }
+                };
+                reader.readAsArrayBuffer(file);
+            };
+
+            // 「リフレッシュ2」を基準に列のズレを自動計算する関数
+            const getTrialStarts = (headers, modeConf) => {
+                if(!headers) return [];
+                const ref2Idx = headers.findIndex(h => h && String(h).replace(/\s+/g, '').includes("リフレッシュ2"));
+                let startIdx = modeConf.fallbackStart;
+                
+                if (ref2Idx !== -1) {
+                    startIdx = ref2Idx;
+                    addLog(`「リフレッシュ 2」を検知し、試行1の開始を ${startIdx} 列目に設定しました`, "success");
+                } else {
+                    const idx = headers.findIndex(h => h && String(h).includes("満足"));
+                    if (idx > 3) {
+                        startIdx = idx - 3;
+                        addLog(`「満足」から逆算し、開始列を ${startIdx} に設定しました`, "warning");
+                    }
+                }
+
+                const starts = [];
+                for(let i=0; i<modeConf.conditions.length; i++) {
+                    starts.push(startIdx + (modeConf.cycle * i));
+                }
+                return starts;
+            };
+
+            const extractData = (resData, magData, modeConf, bestColNum, groupId) => {
+                if (!resData || !magData) return { subjData: [], bestData: [] };
+
+                const magMap = {};
+                const numConds = modeConf.conditions.length;
+
+                magData.forEach((row, i) => {
+                    if (i === 0 || !row) return;
+                    const id = normalizeId(row[0]);
+                    if (id && !isNaN(id)) {
+                        const conds = [];
+                        for(let j=1; j<=numConds; j++) conds.push(String(row[j] || "").trim().toUpperCase());
+                        magMap[id] = conds;
+                    }
+                });
+
+                const headers = resData[0] || [];
+                let idColIdx = headers.findIndex(h => h && (String(h).includes("番号") || String(h).includes("ID")));
+                if (idColIdx === -1) idColIdx = 1; 
+
+                const trialStarts = getTrialStarts(headers, modeConf);
+                const bestColIdx = bestColNum ? bestColNum - 1 : -1;
+                const subjData = [];
+                const bestData = [];
+
+                resData.forEach((row, rowIndex) => {
+                    if (rowIndex === 0 || row[idColIdx] === undefined) return; 
+                    const rawId = normalizeId(row[idColIdx]);
+                    const order = magMap[rawId];
+                    if (!order) return; 
+
+                    const subject = { id: rawId, uid: `G${groupId}-${rawId}`, groupId: `G${groupId}`, data: {} };
+                    order.forEach((cond, tIdx) => {
+                        if (!modeConf.conditions.find(c => c.id === cond)) return;
+                        subject.data[cond] = {};
+                        modeConf.items.forEach((q, qIdx) => {
+                            let val = row[trialStarts[tIdx] + qIdx];
+                            if (typeof val === 'string') {
+                                const match = val.match(/-?\d+/);
+                                val = match ? parseFloat(match[0]) : null;
+                            }
+                            const isNaturalness = q.includes("自然さ");
+                            const fallback = isNaturalness ? 0 : 4;
+                            subject.data[cond][q] = (val === undefined || val === "" || val === null || isNaN(val)) ? fallback : parseFloat(val);
+                        });
+                    });
+                    subjData.push(subject);
+
+                    if (bestColIdx !== -1) {
+                        const bestCellText = String(row[bestColIdx] || "");
+                        if (bestCellText.trim() !== "") {
+                            const normalizedText = bestCellText.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0)).toUpperCase();
+                            const match = normalizedText.match(/\d+/);
+                            let bestTrialNum = match ? parseInt(match[0], 10) : NaN;
+
+                            let bestLetter = null;
+                            if (!isNaN(bestTrialNum) && bestTrialNum >= 1 && bestTrialNum <= numConds) {
+                                bestLetter = order[bestTrialNum - 1];
+                            } else {
+                                const letterMatch = normalizedText.match(/[A-G]/);
+                                if (letterMatch && modeConf.conditions.find(c => c.id === letterMatch[0])) {
+                                    bestLetter = letterMatch[0];
+                                    bestTrialNum = order.indexOf(bestLetter) + 1;
+                                }
+                            }
+
+                            if (bestLetter && modeConf.conditions.find(c => c.id === bestLetter)) {
+                                bestData.push({ id: rawId, uid: `G${groupId}-${rawId}`, trialNum: bestTrialNum || '-', cond: bestLetter, rawText: bestCellText });
+                            }
+                        }
+                    }
+                });
+
+                return { subjData, bestData };
+            };
+
+            useEffect(() => {
+                const canProc1 = rawRes1 && rawMag1;
+                const canProc2 = rawRes2 && rawMag2;
+
+                if (!canProc1 && !canProc2) return;
+
+                try {
+                    let combinedSubj = [];
+                    let combinedBest = [];
+
+                    if (canProc1) {
+                        const d1 = extractData(rawRes1, rawMag1, currentMode, bestCol1, 1);
+                        combinedSubj = [...combinedSubj, ...d1.subjData];
+                        combinedBest = [...combinedBest, ...d1.bestData];
+                    }
+                    if (canProc2) {
+                        const d2 = extractData(rawRes2, rawMag2, currentMode, bestCol2, 2);
+                        combinedSubj = [...combinedSubj, ...d2.subjData];
+                        combinedBest = [...combinedBest, ...d2.bestData];
+                    }
+
+                    // 【修正】同IDが存在する場合、1回目と2回目を合算して平均する処理
+                    const mergedSubjMap = new Map();
+                    combinedSubj.forEach(s => {
+                        if (!mergedSubjMap.has(s.id)) {
+                            // 新規IDの追加
+                            const newSubj = { id: s.id, groupId: s.groupId, data: {}, counts: {} };
+                            Object.keys(s.data).forEach(cond => {
+                                newSubj.data[cond] = { ...s.data[cond] };
+                                newSubj.counts[cond] = {};
+                                Object.keys(s.data[cond]).forEach(q => newSubj.counts[cond][q] = 1);
+                            });
+                            mergedSubjMap.set(s.id, newSubj);
+                        } else {
+                            // 既存IDがある場合はスコアを加算していく
+                            const existing = mergedSubjMap.get(s.id);
+                            existing.groupId = 'G1・G2 統合平均';
+                            Object.keys(s.data).forEach(cond => {
+                                if (!existing.data[cond]) {
+                                    existing.data[cond] = { ...s.data[cond] };
+                                    existing.counts[cond] = {};
+                                    Object.keys(s.data[cond]).forEach(q => existing.counts[cond][q] = 1);
+                                } else {
+                                    Object.keys(s.data[cond]).forEach(q => {
+                                        if (existing.data[cond][q] !== undefined) {
+                                            existing.data[cond][q] += s.data[cond][q];
+                                            existing.counts[cond][q] += 1;
+                                        } else {
+                                            existing.data[cond][q] = s.data[cond][q];
+                                            existing.counts[cond][q] = 1;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+
+                    // 加算したスコアを回数で割って平均値を出す
+                    const finalSubj = [];
+                    mergedSubjMap.forEach(s => {
+                        Object.keys(s.data).forEach(cond => {
+                            Object.keys(s.data[cond]).forEach(q => {
+                                s.data[cond][q] /= s.counts[cond][q];
+                            });
+                        });
+                        delete s.counts; // 計算用の一時変数を削除
+                        finalSubj.push(s);
+                    });
+                    
+                    finalSubj.sort((a, b) => parseInt(a.id) - parseInt(b.id));
+
+                    // 最良条件のカウント
+                    const bestCounts = {};
+                    currentMode.conditions.forEach(c => bestCounts[c.id] = 0);
+                    const finalBest = [];
+                    combinedBest.forEach(b => {
+                        if(bestCounts[b.cond] !== undefined) {
+                            bestCounts[b.cond]++;
+                            finalBest.push(b);
+                        }
+                    });
+
+                    setProcessedData(finalSubj);
+                    setBestConditionData({ counts: bestCounts, details: finalBest.sort((a,b) => parseInt(a.id) - parseInt(b.id)) });
+                    
+                    addLog(`合計 ${finalSubj.length} 名の統合・平均化解析を完了`, "success");
+
+                } catch (err) {
+                    addLog("統合処理中にエラー発生", "error");
+                }
+            }, [rawRes1, rawMag1, bestCol1, rawRes2, rawMag2, bestCol2, currentModeId]);
+
+            const stats = useMemo(() => {
+                if (!processedData || processedData.length === 0) return null;
+                const qName = currentMode.items[selectedIdx];
+                const n = processedData.length;
+                const k = currentMode.conditions.length;
+                const condKeys = currentMode.conditions.map(c => c.id);
+                const isNaturalness = qName.includes("自然");
+
+                const conditionStats = currentMode.conditions.map(c => {
+                    const vals = processedData.map(s => s.data[c.id]?.[qName] ?? (isNaturalness ? 0 : 4));
+                    const sum = vals.reduce((a, b) => a + b, 0);
+                    const mean = sum / n;
+                    const variance = vals.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / Math.max(1, n - 1);
+                    return { id: c.id, label: c.label, mean, sd: Math.sqrt(Math.max(0, variance)), sum };
+                });
+
+                const grandMean = conditionStats.reduce((acc, s) => acc + s.mean, 0) / k;
+                let ssTotal = 0;
+                processedData.forEach(s => condKeys.forEach(c => ssTotal += Math.pow((s.data[c]?.[qName] ?? (isNaturalness ? 0 : 4)) - grandMean, 2)));
+                let ssCond = conditionStats.reduce((acc, s) => acc + Math.pow(s.mean - grandMean, 2), 0) * n;
+                const subjMeans = processedData.map(s => condKeys.reduce((acc, c) => acc + (s.data[c]?.[qName] ?? (isNaturalness ? 0 : 4)), 0) / k);
+                let ssSubj = subjMeans.reduce((acc, sm) => acc + Math.pow(sm - grandMean, 2), 0) * k;
+                const dfCond = k - 1;
+                const dfError = (n - 1) * (k - 1);
+                const msCond = ssCond / dfCond;
+                const msError = Math.max(0.0001, (ssTotal - ssCond - ssSubj) / dfError);
+                const fVal = msCond / msError;
+
+                const qVal = k === 7 ? 4.24 : k === 6 ? 4.15 : 4.0;
+                const hsd = qVal * Math.sqrt(msError / n); 
+                const sigPairs = [];
+                for (let i = 0; i < k; i++) {
+                    for (let j = i + 1; j < k; j++) {
+                        if (Math.abs(conditionStats[i].mean - conditionStats[j].mean) >= hsd) {
+                            sigPairs.push(`${conditionStats[i].label} vs ${conditionStats[j].label}`);
+                        }
+                    }
+                }
+
+                // 【修正】個人のデータをグラフ用のオブジェクトに含める
+                const chartData = conditionStats.map(s => {
+                    const entry = { 
+                        name: s.label, 
+                        mean: parseFloat(s.mean.toFixed(2)), 
+                        sd: parseFloat(s.sd.toFixed(2)), 
+                        errorRange: [s.sd, s.sd] 
+                    };
+                    // 全被験者の値をプロパティとして追加
+                    processedData.forEach(subj => {
+                        entry[`user_${subj.id}`] = subj.data[s.id]?.[qName] ?? (isNaturalness ? 0 : 4);
+                    });
+                    return entry;
+                });
+
+                return { 
+                    chartData, fVal, sigPairs, n, dfCond, dfError, conditionStats
+                };
+            }, [processedData, selectedIdx, currentModeId]);
+
+            const bestChartData = useMemo(() => {
+                if (!bestConditionData || !bestConditionData.counts) return [];
+                return currentMode.conditions.map(c => ({ name: c.label, count: bestConditionData.counts[c.id] || 0 }));
+            }, [bestConditionData, currentModeId]);
+
+            const isNaturalness = currentMode.items[selectedIdx].includes("自然さ");
+
+            return (
+                <div className="p-4 md:p-8 font-sans text-sm">
+                    <div className="max-w-[1400px] mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8">
+                        {/* 左側：設定パネル */}
+                        <div className="lg:col-span-4 space-y-6 print-hidden">
+                            <div className="bg-slate-900 p-2 rounded-3xl shadow-xl flex gap-1 border-4 border-slate-800">
+                                <button onClick={() => switchMode('EXP1')} className={`flex-1 py-3 rounded-2xl font-black text-xs transition-all ${currentModeId === 'EXP1' ? 'bg-blue-600 text-white shadow-lg' : 'text-slate-400 hover:bg-slate-800'}`}>実験1 (7条件)</button>
+                                <button onClick={() => switchMode('EXP2')} className={`flex-1 py-3 rounded-2xl font-black text-xs transition-all ${currentModeId === 'EXP2' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:bg-slate-800'}`}>実験2 (6条件)</button>
+                            </div>
+
+                            <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
+                                <h2 className="text-xs font-black text-slate-400 uppercase tracking-widest mb-4 flex items-center gap-2">
+                                    <Icon name="layers" size={16} className="text-blue-600" /> データ読み込み (G1 & G2)
+                                </h2>
+                                <div className="space-y-4">
+                                    <div className="p-4 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
+                                        <span className="text-[10px] font-bold text-slate-500 block mb-2 uppercase">【G1】 管理表 ＆ 回答</span>
+                                        <div className="space-y-2">
+                                            <input type="file" onChange={(e) => handleFileUpload(1, 'mag', e)} className="text-[10px] w-full bg-white p-1 rounded border" title="管理表1" />
+                                            <input type="file" onChange={(e) => handleFileUpload(1, 'res', e)} className="text-[10px] w-full bg-white p-1 rounded border" title="回答データ1" />
+                                            <div className="flex items-center gap-2 mt-2">
+                                                <span className="text-[10px] text-slate-500 font-bold">最良選択列:</span>
+                                                <input type="number" value={bestCol1} onChange={e => setBestCol1(parseInt(e.target.value) || "")} className="w-16 p-1 border rounded text-xs text-center font-bold text-indigo-600" />
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="p-4 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
+                                        <span className="text-[10px] font-bold text-slate-500 block mb-2 uppercase">【G2】 追加の管理表 ＆ 回答</span>
+                                        <div className="space-y-2">
+                                            <input type="file" onChange={(e) => handleFileUpload(2, 'mag', e)} className="text-[10px] w-full bg-white p-1 rounded border" title="管理表2" />
+                                            <input type="file" onChange={(e) => handleFileUpload(2, 'res', e)} className="text-[10px] w-full bg-white p-1 rounded border" title="回答データ2" />
+                                            <div className="flex items-center gap-2 mt-2">
+                                                <span className="text-[10px] text-slate-500 font-bold">最良選択列:</span>
+                                                <input type="number" value={bestCol2} onChange={e => setBestCol2(parseInt(e.target.value) || "")} className="w-16 p-1 border rounded text-xs text-center font-bold text-indigo-600" />
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="flex bg-white p-2 rounded-3xl shadow-sm border border-slate-200">
+                                <button onClick={() => setActiveTab('likert')} className={`flex-1 py-3 rounded-2xl font-black text-xs transition-all ${activeTab === 'likert' ? 'bg-blue-600 text-white shadow-lg' : 'text-slate-400'}`}>項目別評価</button>
+                                <button onClick={() => setActiveTab('best')} className={`flex-1 py-3 rounded-2xl font-black text-xs transition-all ${activeTab === 'best' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400'}`}>最良条件</button>
+                            </div>
+
+                            <div className="bg-slate-900 text-white p-6 rounded-3xl shadow-2xl space-y-4">
+                                <h2 className="text-[10px] font-black text-blue-400 uppercase tracking-widest flex items-center gap-2">
+                                    <Icon name="bug" size={14}/> ログ (Debug)
+                                </h2>
+                                <div className="bg-black/30 rounded-xl p-4 h-32 overflow-y-auto custom-scrollbar font-mono text-[9px] space-y-1">
+                                    {debugLogs.length === 0 && <p className="text-slate-600 italic">待機中...</p>}
+                                    {debugLogs.map((log, i) => (
+                                        <div key={i} className={`text-left ${log.type === "error" ? "text-rose-400 font-bold" : log.type === "warning" ? "text-amber-400" : log.type === "success" ? "text-emerald-400" : "text-slate-300"}`}>
+                                            [{log.time}] {log.msg}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+
+                            {processedData && activeTab === 'likert' && (
+                                <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
+                                    <h2 className="text-xs font-black text-slate-400 uppercase tracking-widest mb-4 flex items-center gap-2">
+                                        <Icon name="bar-chart-3" size={16} className="text-blue-600" /> 分析項目の切り替え
+                                    </h2>
+                                    <div className="space-y-1 h-[250px] overflow-y-auto pr-2 custom-scrollbar text-sm font-bold text-left">
+                                        {currentMode.items.map((item, idx) => (
+                                            <button
+                                                key={idx}
+                                                onClick={() => setSelectedIdx(idx)}
+                                                className={`w-full text-left px-4 py-3 rounded-2xl transition-all ${
+                                                    selectedIdx === idx ? 'bg-blue-600 text-white shadow-lg scale-[1.02]' : 'hover:bg-slate-50 text-slate-600'
+                                                }`}
+                                            >
+                                                {idx + 1}. {item}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* 右側：メイングラフ */}
+                        <div className="lg:col-span-8 space-y-6">
+                            {!stats ? (
+                                <div className="bg-white h-[700px] rounded-[64px] shadow-xl border border-dashed border-slate-200 flex flex-col items-center justify-center text-slate-300 text-center">
+                                    <Icon name="search" size={80} className="mb-6 opacity-10 animate-pulse" />
+                                    <h3 className="text-2xl font-black text-slate-900 mb-2 italic">ULTIMATE INTEGRATION ENGINE</h3>
+                                    <p className="text-sm px-10 text-center leading-relaxed">
+                                        【{currentMode.title}】の解析待機中です。<br/>左側からG1/G2のファイルを読み込んでください。
+                                    </p>
+                                </div>
+                            ) : (
+                                <div className="bg-white p-10 md:p-14 rounded-[64px] shadow-2xl border border-slate-200 relative overflow-hidden">
+                                    
+                                    {activeTab === 'likert' ? (
+                                        <>
+                                            <div className="mb-14 text-center">
+                                                <div className="inline-flex items-center gap-2 px-3 py-1 bg-slate-900 text-white text-[10px] font-black rounded-full mb-4 uppercase tracking-tighter">
+                                                    <Icon name="zap" size={12}/> {currentModeId} COMBINED ANALYSIS (n={stats.n})
+                                                </div>
+                                                <h3 className="text-3xl font-black text-slate-900 tracking-tight italic">
+                                                    図： 「{currentMode.items[selectedIdx]}」の評価
+                                                </h3>
+                                                <div className="flex items-center justify-center gap-4 mt-4">
+                                                    <p className="text-slate-400 text-[10px] font-bold tracking-widest uppercase italic">
+                                                        Mean ± Standard Deviation / Scale: {isNaturalness ? "±3" : "1-7"}
+                                                    </p>
+                                                    {/* 個人データ表示トグル */}
+                                                    <label className="flex items-center gap-2 cursor-pointer bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-sm hover:bg-slate-50 transition-colors print-hidden">
+                                                        <input 
+                                                            type="checkbox" 
+                                                            checked={showIndividualLines} 
+                                                            onChange={(e) => setShowIndividualLines(e.target.checked)} 
+                                                            className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500" 
+                                                        />
+                                                        <span className="text-[11px] font-bold text-slate-700">個人データの推移グラフを表示</span>
+                                                    </label>
+                                                </div>
+                                            </div>
+
+                                            {/* 棒グラフ（平均値＋エラーバー） */}
+                                            <div className="h-[480px] w-full mb-12">
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <ComposedChart data={stats.chartData} margin={{ top: 20, right: 30, left: 20, bottom: 40 }}>
+                                                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                                                        <XAxis dataKey="name" axisLine={{stroke: AXIS_COLOR, strokeWidth: 2}} tick={{fill: AXIS_COLOR, fontWeight: 900, fontSize: 22}} label={{ value: '実験条件', position: 'bottom', offset: 25, fontSize: 22, fontWeight: 900, fill: AXIS_COLOR }} />
+                                                        <YAxis 
+                                                            domain={isNaturalness ? [-3, 3] : [1, 7]} 
+                                                            ticks={isNaturalness ? [-3, -2, -1, 0, 1, 2, 3] : [1, 2, 3, 4, 5, 6, 7]} 
+                                                            axisLine={{stroke: AXIS_COLOR, strokeWidth: 2}} tick={{fill: AXIS_COLOR, fontWeight: 800}}
+                                                            label={{ value: `「${currentMode.items[selectedIdx]}」の評価値`, angle: -90, position: 'insideLeft', offset: -10, fontSize: 20, fontWeight: 900, fill: AXIS_COLOR, dx: 5 }} 
+                                                        />
+                                                        <Tooltip content={<CustomTooltip />} cursor={{fill: '#f1f5f9'}} />
+                                                        {isNaturalness && <ReferenceLine y={0} stroke={AXIS_COLOR} strokeWidth={2.5} />}
+                                                        
+                                                        {/* メインの棒グラフ */}
+                                                        <Bar dataKey="mean" barSize={40} radius={[4, 4, 0, 0]} fill={BAR_COLOR}>
+                                                            <ErrorBar dataKey="errorRange" width={8} strokeWidth={2} stroke="#1e3a8a" direction="y" />
+                                                        </Bar>
+                                                    </ComposedChart>
+                                                </ResponsiveContainer>
+                                            </div>
+
+                                            {/* 個人データ推移の線グラフ */}
+                                            {showIndividualLines && (
+                                                <div className="mt-16 mb-12 border-t border-slate-200 pt-12 animate-in fade-in duration-500">
+                                                    <div className="mb-10 text-center">
+                                                        <h3 className="text-2xl font-black text-slate-800 tracking-tight italic">
+                                                            【推移】「{currentMode.items[selectedIdx]}」の個人別プロット
+                                                        </h3>
+                                                        <p className="text-slate-400 text-[10px] font-bold mt-2 tracking-widest uppercase italic">
+                                                            Individual Trajectories (Thin Lines) and Mean Trend (Thick Black Line)
+                                                        </p>
+                                                    </div>
+                                                    <div className="h-[480px] w-full">
+                                                        <ResponsiveContainer width="100%" height="100%">
+                                                            <ComposedChart data={stats.chartData} margin={{ top: 20, right: 30, left: 20, bottom: 40 }}>
+                                                                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                                                                <XAxis dataKey="name" axisLine={{stroke: AXIS_COLOR, strokeWidth: 2}} tick={{fill: AXIS_COLOR, fontWeight: 900, fontSize: 22}} label={{ value: '実験条件', position: 'bottom', offset: 25, fontSize: 22, fontWeight: 900, fill: AXIS_COLOR }} />
+                                                                <YAxis 
+                                                                    domain={isNaturalness ? [-3, 3] : [1, 7]} 
+                                                                    ticks={isNaturalness ? [-3, -2, -1, 0, 1, 2, 3] : [1, 2, 3, 4, 5, 6, 7]} 
+                                                                    axisLine={{stroke: AXIS_COLOR, strokeWidth: 2}} tick={{fill: AXIS_COLOR, fontWeight: 800}}
+                                                                    label={{ value: `「${currentMode.items[selectedIdx]}」の評価値`, angle: -90, position: 'insideLeft', offset: -20, fontSize: 22, fontWeight: 900, fill: AXIS_COLOR }} 
+                                                                />
+                                                                <Tooltip content={<CustomTooltip />} cursor={{fill: '#f1f5f9'}} />
+                                                                {isNaturalness && <ReferenceLine y={0} stroke={AXIS_COLOR} strokeWidth={2.5} />}
+                                                                
+                                                                {/* 個人の線グラフ（細く・ドットなし） */}
+                                                                {processedData.map((subj, idx) => (
+                                                                    <Line
+                                                                        key={`line-${subj.id}`}
+                                                                        type="monotone"
+                                                                        dataKey={`user_${subj.id}`}
+                                                                        stroke={`hsl(${(idx * 137) % 360}, 60%, 65%)`}
+                                                                        strokeWidth={1}
+                                                                        dot={false}
+                                                                        activeDot={{ r: 4 }}
+                                                                        name={`ID ${subj.id}`}
+                                                                        isAnimationActive={false}
+                                                                    />
+                                                                ))}
+
+                                                                {/* 全体平均の太い黒線 */}
+                                                                <Line
+                                                                    type="monotone"
+                                                                    dataKey="mean"
+                                                                    stroke="#000000"
+                                                                    strokeWidth={4}
+                                                                    dot={{ r: 6, fill: '#000000' }}
+                                                                    activeDot={{ r: 8 }}
+                                                                    name="全体平均"
+                                                                    isAnimationActive={false}
+                                                                />
+                                                            </ComposedChart>
+                                                        </ResponsiveContainer>
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            <div className="mt-12 mb-10">
+                                                <h4 className="text-sm font-black text-slate-800 mb-6 flex items-center gap-2 uppercase tracking-widest border-b border-slate-100 pb-3">
+                                                    <Icon name="table" size={18} className="text-blue-600"/> 結合済み被験者データ一覧（{currentMode.items[selectedIdx]}）
+                                                </h4>
+                                                <div className="overflow-x-auto rounded-[24px] border border-slate-200">
+                                                    <table className="w-full text-[10px] text-center border-collapse">
+                                                        <thead className="bg-slate-50 font-black text-slate-700">
+                                                            <tr>
+                                                                <th className="p-3 border-r border-slate-200">Group</th>
+                                                                <th className="p-3 border-r border-slate-200">ID</th>
+                                                                {currentMode.conditions.map(c => <th key={c.id} className="p-3 border-r border-slate-200">{c.label}</th>)}
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                            {processedData.map((subj) => (
+                                                                <tr key={subj.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors">
+                                                                    <td className="p-3 border-r border-slate-200 font-bold text-indigo-400 bg-indigo-50/30">{subj.groupId}</td>
+                                                                    <td className="p-3 border-r border-slate-200 font-bold text-slate-600 bg-slate-50/50">ID {subj.id}</td>
+                                                                    {currentMode.conditions.map(c => {
+                                                                        const val = subj.data[c.id]?.[currentMode.items[selectedIdx]];
+                                                                        const displayVal = val !== undefined ? parseFloat(val).toFixed(1) : "-";
+                                                                        return (
+                                                                            <td key={c.id} className={`p-3 border-r border-slate-200 font-bold ${val > 4 || (isNaturalness && val > 0) ? 'text-blue-600' : 'text-slate-700'}`}>
+                                                                                {displayVal}
+                                                                            </td>
+                                                                        );
+                                                                    })}
+                                                                </tr>
+                                                            ))}
+                                                            <tr className="bg-slate-900 text-white font-black uppercase text-[12px]">
+                                                                <td colSpan="2" className="p-4 border-r border-slate-700 text-center">Mean (全体平均)</td>
+                                                                {stats.conditionStats.map((s, i) => <td key={i} className="p-4 border-r border-slate-700 text-green-400">{s.mean.toFixed(2)}</td>)}
+                                                            </tr>
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            </div>
+
+                                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+                                                <div className="bg-indigo-900 text-white p-8 rounded-[40px] shadow-inner border-l-[12px] border-indigo-400">
+                                                    <h4 className="text-xs font-black mb-4 flex items-center gap-2 text-indigo-300 uppercase tracking-widest border-b border-white/10 pb-3">
+                                                        <Icon name="list-filter" size={18}/> Tukey HSD 有意差判定
+                                                    </h4>
+                                                    <div className="space-y-2">
+                                                        {stats.sigPairs.length > 0 ? stats.sigPairs.map((p, i) => (
+                                                            <div key={i} className="bg-white/10 px-4 py-2 rounded-xl text-[10px] font-bold flex justify-between items-center">
+                                                                <span>{p}</span><span className="text-yellow-400 font-black tracking-tighter uppercase text-[8px] bg-yellow-400/10 px-2 py-1 rounded-md">Significant (*)</span>
+                                                            </div>
+                                                        )) : <p className="text-xs text-indigo-300 italic py-4 text-center font-bold">有意な差は認められませんでした</p>}
+                                                    </div>
+                                                </div>
+
+                                                <div className="bg-slate-900 text-white p-8 rounded-[40px] shadow-inner">
+                                                    <h4 className="text-xs font-black mb-4 flex items-center gap-2 text-slate-400 uppercase tracking-widest border-b border-white/10 pb-3 font-sans">
+                                                        <Icon name="sigma" size={18}/> ANOVA 統計サマリー
+                                                    </h4>
+                                                    <div className="space-y-4">
+                                                        <div className="flex justify-between items-center border-b border-white/5 pb-2">
+                                                            <span className="text-[10px] text-slate-500 uppercase font-mono tracking-tighter">ANOVA F({stats.dfCond}, {stats.dfError})</span>
+                                                            <span className="text-xl font-black text-white">{stats.fVal.toFixed(3)}</span>
+                                                        </div>
+                                                        <div className="flex justify-between items-center">
+                                                            <span className="text-[10px] text-slate-500 uppercase font-mono tracking-tighter">Significance</span>
+                                                            <span className={`text-xs font-bold ${stats.fVal > 2.195 ? 'text-green-400' : 'text-slate-500'}`}>
+                                                                {stats.fVal >= 3.09 ? "p < 0.01 (**)" : stats.fVal >= 2.195 ? "p < 0.05 (*)" : "n.s."}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <div className="mb-14 text-center">
+                                                <div className="inline-flex items-center gap-2 px-3 py-1 bg-indigo-600 text-white text-[10px] font-black rounded-full mb-4 uppercase tracking-tighter shadow-sm">
+                                                    <Icon name="trophy" size={12}/> Preferred Stimulus Analysis
+                                                </div>
+                                                <h3 className="text-3xl font-black text-slate-900 tracking-tight italic">
+                                                    図： 強制選択法による最良条件の頻度
+                                                </h3>
+                                                <p className="text-slate-400 text-[10px] font-bold mt-2 tracking-widest uppercase italic">
+                                                    Combined Number of People (n={processedData.length})
+                                                </p>
+                                            </div>
+
+                                            <div className="h-[480px] w-full mb-12">
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <BarChart data={bestChartData} margin={{ top: 40, right: 30, left: 20, bottom: 40 }}>
+                                                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                                                        <XAxis dataKey="name" axisLine={{stroke: AXIS_COLOR, strokeWidth: 2.5}} tick={{fill: AXIS_COLOR, fontWeight: 900, fontSize: 22}} />
+                                                        <YAxis allowDecimals={false} domain={[0, 'auto']} axisLine={{stroke: AXIS_COLOR, strokeWidth: 2.5}} tick={{fill: AXIS_COLOR, fontWeight: 800}} label={{ value: '選択人数（名）', angle: -90, position: 'insideLeft', offset: -10, fontSize: 22, fontWeight: 900, fill: AXIS_COLOR }} />
+                                                        <Bar dataKey="count" fill="#4f46e5" barSize={50} radius={[8, 8, 0, 0]}>
+                                                            <LabelList dataKey="count" position="top" style={{fill: AXIS_COLOR, fontWeight: 900, fontSize: 22}} />
+                                                        </Bar>
+                                                    </BarChart>
+                                                </ResponsiveContainer>
+                                            </div>
+
+                                            <div className="mt-12 mb-10">
+                                                <h4 className="text-sm font-black text-slate-800 mb-6 flex items-center gap-2 uppercase tracking-widest border-b border-slate-100 pb-3">
+                                                    <Icon name="users" size={18} className="text-indigo-600"/> 統合最良選択リスト
+                                                </h4>
+                                                <div className="overflow-x-auto rounded-[24px] border border-slate-200 bg-white shadow-inner">
+                                                    <table className="w-full text-[10px] text-center border-collapse">
+                                                        <thead className="bg-slate-50 font-black text-slate-700 text-center">
+                                                            <tr>
+                                                                <th className="p-3 border-r border-slate-200">Group</th>
+                                                                <th className="p-3 border-r border-slate-200">被験者 ID</th>
+                                                                <th className="p-3 border-r border-slate-200">回答テキスト (抽出)</th>
+                                                                <th className="p-3">最良条件 (推定)</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                            {bestConditionData.details.map((item, dIdx) => (
+                                                                <tr key={`best-${item.id}-${dIdx}`} className="border-b border-slate-100 last:border-0 hover:bg-slate-50 transition-colors">
+                                                                    <td className="p-3 border-r border-slate-200 font-bold text-indigo-400 bg-indigo-50/30">ID {item.id}</td>
+                                                                    <td className="p-3 border-r border-slate-200 font-bold text-slate-600">ID {item.id}</td>
+                                                                    <td className="p-3 border-r border-slate-200">
+                                                                        {item.rawText} <span className="text-[9px] text-slate-400 ml-1">(第{item.trialNum}試行)</span>
+                                                                    </td>
+                                                                    <td className="p-3 font-black text-indigo-600">{item.label} (条件{item.cond})</td>
+                                                                </tr>
+                                                            ))}
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            </div>
+                                        </>
+                                    )}
+
+                                    <div className="flex justify-end print-hidden mt-10">
+                                        <button onClick={() => window.print()} className="bg-slate-900 text-white px-10 py-5 rounded-3xl font-black shadow-xl transition-all active:scale-95 flex items-center gap-3 hover:bg-blue-700">
+                                            <Icon name="download" size={24} />図を保存・印刷
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
